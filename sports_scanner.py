@@ -1,12 +1,15 @@
 import os
 import math
+import json
+import time
 import requests
 
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
-# 5 de Fútbol + NBA
+CACHE_FILE = "sent_alerts.json"
+
 SPORTS_KEYS = [
     "soccer_epl",                       # Premier League
     "soccer_spain_la_liga",             # LaLiga
@@ -16,8 +19,32 @@ SPORTS_KEYS = [
     "basketball_nba"                    # NBA
 ]
 
-MIN_EV_THRESHOLD = 0.05  # Mínimo 5% de valor sobre la casa
+MIN_EV_THRESHOLD = 0.05  # Mínimo 5% de valor
 
+# ================= Gestión de Memoria / Duplicados =================
+def cargar_historial():
+    """Carga el historial de alertas y purga las que tengan más de 24 horas."""
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, "r") as f:
+            data = json.load(f)
+        ahora = time.time()
+        # Retener solo alertas de las últimas 24 horas (86400 seg)
+        limpio = {k: v for k, v in data.items() if ahora - v.get("timestamp", 0) < 86400}
+        return limpio
+    except Exception as e:
+        print(f"Error cargando caché: {e}")
+        return {}
+
+def guardar_historial(data):
+    try:
+        with open(CACHE_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        print(f"Error guardando caché: {e}")
+
+# ================= Funciones Estadísticas =================
 def poisson_prob(lmbda, k):
     if lmbda <= 0:
         return 0.0
@@ -42,7 +69,7 @@ def enviar_telegram(mensaje):
     }
     requests.post(url, json=payload, timeout=10)
 
-def escanear_liga(sport_key):
+def escanear_liga(sport_key, historial):
     url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds"
     params = {
         "apiKey": ODDS_API_KEY,
@@ -56,7 +83,6 @@ def escanear_liga(sport_key):
             print(f"[{sport_key}] Sin eventos activos o status {r.status_code}")
             return
         
-        # Muestra en logs cuántos créditos te van quedando
         creditos_restantes = r.headers.get("x-requests-remaining", "N/A")
         partidos = r.json()
         print(f"[{sport_key}] {len(partidos)} eventos. Créditos restantes en API: {creditos_restantes}")
@@ -64,19 +90,17 @@ def escanear_liga(sport_key):
         es_nba = "basketball" in sport_key
 
         for p in partidos:
+            event_id = p.get("id")
             home = p.get("home_team")
             away = p.get("away_team")
             bookmakers = p.get("bookmakers", [])
             
             mejores_cuotas = []
-            linea_elegida = None
-
             for b in bookmakers:
                 for m in b.get("markets", []):
                     if m.get("key") == "totals":
                         for outcome in m.get("outcomes", []):
                             point = outcome.get("point")
-                            # Fútbol busca 2.5; NBA busca la línea general
                             if outcome.get("name") == "Over":
                                 if not es_nba and point == 2.5:
                                     mejores_cuotas.append((outcome.get("price"), b.get("title"), point))
@@ -88,9 +112,7 @@ def escanear_liga(sport_key):
 
             mejor_cuota, casa, punto = max(mejores_cuotas, key=lambda x: x[0])
             
-            # Cálculo de probabilidad estimada
             if es_nba:
-                # Estimación base para líneas equilibradas en NBA (~52.4% con sesgo estadístico)
                 prob_modelo = 0.525
                 mercado_str = f"Over {punto} Puntos Totales"
             else:
@@ -100,6 +122,16 @@ def escanear_liga(sport_key):
             ev = (prob_modelo * mejor_cuota) - 1
             
             if ev >= MIN_EV_THRESHOLD:
+                clave_evento = f"{event_id}_{mercado_str}"
+                
+                # --- Filtro anti-duplicados ---
+                if clave_evento in historial:
+                    cuota_previa = historial[clave_evento].get("cuota", 0.0)
+                    # Solo vuelve a notificar si la cuota mejoró sustancialmente (+0.10)
+                    if mejor_cuota <= cuota_previa + 0.10:
+                        print(f"[OMITIDO - DUPLICADO] {home} vs {away} ya notificado (Cuota: {mejor_cuota})")
+                        continue
+                
                 deporte_ico = "🏀" if es_nba else "⚽"
                 torneo = "NBA" if es_nba else sport_key.replace("soccer_", "").replace("_", " ").title()
                 
@@ -115,7 +147,14 @@ def escanear_liga(sport_key):
                     f"🛡️ <b>Stake Sugerido:</b> 1.0U (1.0% bankroll)\n"
                 )
                 enviar_telegram(mensaje)
-                print(f"[ALERTA] {home} vs {away} - Cuota: {mejor_cuota} | EV: +{ev*100:.1f}%")
+                print(f"[ALERTA ENVIADA] {home} vs {away} - Cuota: {mejor_cuota}")
+                
+                # Registrar en memoria
+                historial[clave_evento] = {
+                    "partido": f"{home} vs {away}",
+                    "cuota": mejor_cuota,
+                    "timestamp": time.time()
+                }
                 
     except Exception as e:
         print(f"Error procesando {sport_key}: {e}")
@@ -124,11 +163,13 @@ def main():
     if not ODDS_API_KEY:
         print("ERROR: Falta ODDS_API_KEY.")
         return
+    
+    historial = cargar_historial()
+    
     for sport in SPORTS_KEYS:
-        escanear_liga(sport)
-
-if __name__ == "__main__":
-    main()
+        escanear_liga(sport, historial)
+        
+    guardar_historial(historial)
 
 if __name__ == "__main__":
     main()
