@@ -1,5 +1,4 @@
 import os
-import math
 import json
 import time
 import requests
@@ -19,20 +18,18 @@ SPORTS_KEYS = [
     "basketball_nba"                    # NBA
 ]
 
-MIN_EV_THRESHOLD = 0.05  # Mínimo 5% de valor
+# Umbral de valor matemático real sobre el mercado
+MIN_EV_THRESHOLD = 0.06  # Mínimo 6% de ventaja real
 
-# ================= Gestión de Memoria / Duplicados =================
 def cargar_historial():
-    """Carga el historial de alertas y purga las que tengan más de 24 horas."""
     if not os.path.exists(CACHE_FILE):
         return {}
     try:
         with open(CACHE_FILE, "r") as f:
             data = json.load(f)
         ahora = time.time()
-        # Retener solo alertas de las últimas 24 horas (86400 seg)
-        limpio = {k: v for k, v in data.items() if ahora - v.get("timestamp", 0) < 86400}
-        return limpio
+        # Conservar solo últimas 24 horas
+        return {k: v for k, v in data.items() if ahora - v.get("timestamp", 0) < 86400}
     except Exception as e:
         print(f"Error cargando caché: {e}")
         return {}
@@ -43,20 +40,6 @@ def guardar_historial(data):
             json.dump(data, f, indent=2)
     except Exception as e:
         print(f"Error guardando caché: {e}")
-
-# ================= Funciones Estadísticas =================
-def poisson_prob(lmbda, k):
-    if lmbda <= 0:
-        return 0.0
-    return (math.exp(-lmbda) * (lmbda ** k)) / math.factorial(k)
-
-def calcular_prob_over_2_5(exp_local=1.45, exp_visita=1.25):
-    prob_under = 0.0
-    for gl in range(3):
-        for gv in range(3):
-            if gl + gv < 3:
-                prob_under += poisson_prob(exp_local, gl) * poisson_prob(exp_visita, gv)
-    return 1.0 - prob_under
 
 def enviar_telegram(mensaje):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -80,12 +63,12 @@ def escanear_liga(sport_key, historial):
     try:
         r = requests.get(url, params=params, timeout=15)
         if r.status_code != 200:
-            print(f"[{sport_key}] Sin eventos activos o status {r.status_code}")
+            print(f"[{sport_key}] Sin respuesta adecuada ({r.status_code})")
             return
         
         creditos_restantes = r.headers.get("x-requests-remaining", "N/A")
         partidos = r.json()
-        print(f"[{sport_key}] {len(partidos)} eventos. Créditos restantes en API: {creditos_restantes}")
+        print(f"[{sport_key}] {len(partidos)} partidos. Créditos restantes: {creditos_restantes}")
         
         es_nba = "basketball" in sport_key
 
@@ -95,61 +78,80 @@ def escanear_liga(sport_key, historial):
             away = p.get("away_team")
             bookmakers = p.get("bookmakers", [])
             
-            mejores_cuotas = []
+            # Recolectar pares Over/Under por casa para calcular probabilidad justa
+            over_quotes = []
+            fair_probs_over = []
+
             for b in bookmakers:
+                casa_nombre = b.get("title")
                 for m in b.get("markets", []):
                     if m.get("key") == "totals":
+                        odds_over = None
+                        odds_under = None
+                        punto = None
+                        
                         for outcome in m.get("outcomes", []):
-                            point = outcome.get("point")
+                            pt = outcome.get("point")
+                            # Filtrar Over 2.5 en fútbol o cualquier línea en NBA
+                            if not es_nba and pt != 2.5:
+                                continue
+                            
+                            punto = pt
                             if outcome.get("name") == "Over":
-                                if not es_nba and point == 2.5:
-                                    mejores_cuotas.append((outcome.get("price"), b.get("title"), point))
-                                elif es_nba and point is not None:
-                                    mejores_cuotas.append((outcome.get("price"), b.get("title"), point))
-            
-            if not mejores_cuotas:
+                                odds_over = outcome.get("price")
+                            elif outcome.get("name") == "Under":
+                                odds_under = outcome.get("price")
+
+                        if odds_over and odds_under:
+                            # 1. Quitar el margen de la casa (No-Vig)
+                            inv_over = 1.0 / odds_over
+                            inv_under = 1.0 / odds_under
+                            prob_justa_over = inv_over / (inv_over + inv_under)
+                            
+                            fair_probs_over.append(prob_justa_over)
+                            over_quotes.append((odds_over, casa_nombre, punto))
+
+            # Si no hay suficiente liquidez o datos de dos vías, omitir
+            if not over_quotes or not fair_probs_over:
                 continue
 
-            mejor_cuota, casa, punto = max(mejores_cuotas, key=lambda x: x[0])
+            # Probabilidad real del mercado: promedio de probabilidades sin margen
+            prob_mercado_real = sum(fair_probs_over) / len(fair_probs_over)
             
-            if es_nba:
-                prob_modelo = 0.525
-                mercado_str = f"Over {punto} Puntos Totales"
-            else:
-                prob_modelo = calcular_prob_over_2_5(exp_local=1.45, exp_visita=1.25)
-                mercado_str = "Más de 2.5 Goles (Over 2.5)"
+            # Mejor cuota ofrecida en todas las casas
+            mejor_cuota, mejor_casa, linea_punto = max(over_quotes, key=lambda x: x[0])
+            
+            # Cálculo de Valor Esperado (+EV) contra la probabilidad real de ese partido
+            ev = (prob_mercado_real * mejor_cuota) - 1
+            
+            mercado_str = f"Over {linea_punto} Puntos" if es_nba else "Más de 2.5 Goles (Over 2.5)"
 
-            ev = (prob_modelo * mejor_cuota) - 1
-            
             if ev >= MIN_EV_THRESHOLD:
                 clave_evento = f"{event_id}_{mercado_str}"
                 
-                # --- Filtro anti-duplicados ---
+                # Control anti-duplicados
                 if clave_evento in historial:
                     cuota_previa = historial[clave_evento].get("cuota", 0.0)
-                    # Solo vuelve a notificar si la cuota mejoró sustancialmente (+0.10)
-                    if mejor_cuota <= cuota_previa + 0.10:
-                        print(f"[OMITIDO - DUPLICADO] {home} vs {away} ya notificado (Cuota: {mejor_cuota})")
+                    if mejor_cuota <= cuota_previa + 0.08:
                         continue
                 
                 deporte_ico = "🏀" if es_nba else "⚽"
                 torneo = "NBA" if es_nba else sport_key.replace("soccer_", "").replace("_", " ").title()
                 
                 mensaje = (
-                    f"{deporte_ico} <b>SEÑAL DE VALOR (+EV DETECTADO)</b>\n\n"
+                    f"{deporte_ico} <b>SEÑAL DE VALOR FILTRADA (+EV)</b>\n\n"
                     f"🏆 <b>Competición:</b> {torneo}\n"
                     f"⚔️ <b>Partido:</b> {home} vs {away}\n"
                     f"🎯 <b>Mercado:</b> {mercado_str}\n"
-                    f"🏢 <b>Bookmaker:</b> {casa}\n"
-                    f"📈 <b>Cuota Ofrecida:</b> {mejor_cuota:.2f}\n"
-                    f"📊 <b>Prob. Estimada:</b> {prob_modelo * 100:.1f}%\n"
-                    f"💰 <b>Edge / EV:</b> +{ev * 100:.2f}%\n"
+                    f"🏢 <b>Mejor Bookmaker:</b> {mejor_casa}\n"
+                    f"📈 <b>Cuota Top:</b> {mejor_cuota:.2f}\n"
+                    f"📊 <b>Prob. Real Mercado (No-Vig):</b> {prob_mercado_real * 100:.1f}%\n"
+                    f"💰 <b>Edge / EV Real:</b> +{ev * 100:.2f}%\n"
                     f"🛡️ <b>Stake Sugerido:</b> 1.0U (1.0% bankroll)\n"
                 )
                 enviar_telegram(mensaje)
-                print(f"[ALERTA ENVIADA] {home} vs {away} - Cuota: {mejor_cuota}")
+                print(f"[ALERTA REAL] {home} vs {away} - Cuota: {mejor_cuota} | EV: +{ev*100:.1f}%")
                 
-                # Registrar en memoria
                 historial[clave_evento] = {
                     "partido": f"{home} vs {away}",
                     "cuota": mejor_cuota,
@@ -161,7 +163,7 @@ def escanear_liga(sport_key, historial):
 
 def main():
     if not ODDS_API_KEY:
-        print("ERROR: Falta ODDS_API_KEY.")
+        print("Falta ODDS_API_KEY.")
         return
     
     historial = cargar_historial()
