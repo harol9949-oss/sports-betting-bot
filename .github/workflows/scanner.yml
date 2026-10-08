@@ -2,11 +2,11 @@ name: Sports Scanner
 
 on:
   schedule:
-    # 11:00 UTC = 6:00 AM hora Colombia (ideal para partidos de la mañana en Europa)
+    # 6:00 AM hora Colombia
     - cron: '0 11 * * *'
-    # 17:00 UTC = 12:00 PM hora Colombia (ideal para partidos de la tarde, Sudamérica y NBA nocturna)
+    # 12:00 PM hora Colombia
     - cron: '0 17 * * *'
-  workflow_dispatch: # Ejecución manual con un clic cuando quieras
+  workflow_dispatch:
 
 jobs:
   run-scanner:
@@ -19,6 +19,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Restaurar memoria de alertas (Cache)
+        uses: actions/cache@v4
+        with:
+          path: sent_alerts.json
+          key: alerts-cache-${{ github.run_id }}
+          restore-keys: |
+            alerts-cache-
 
       - name: Instalar dependencias
         run: |
