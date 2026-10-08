@@ -9,27 +9,22 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
 
 CACHE_FILE = "sent_alerts.json"
 
-# Lista completa: Principales + Secundarias lentas + Baloncesto
+# Ligas principales + secundarias lentas + NBA
 TARGET_SPORTS = [
-    # Principales
     "soccer_epl",                       # Premier League
     "soccer_spain_la_liga",             # LaLiga
     "soccer_uefa_champions_league",     # Champions League
     "soccer_conmebol_copa_libertadores",# Copa Libertadores
     "soccer_colombia_primera_a",        # Liga BetPlay
-    
-    # Secundarias lentas (ajustan cuotas tarde)
     "soccer_efl_champ",                 # Championship Inglaterra
-    "soccer_netherlands_eredivisie",    # Holanda Eredivisie
-    "soccer_spain_segunda_division",    # Segunda División de España
+    "soccer_netherlands_eredivisie",    # Eredivisie Holanda
+    "soccer_spain_segunda_division",    # Segunda España
     "soccer_mexico_ligamx",             # Liga MX
-    
-    # Baloncesto
     "basketball_nba"                    # NBA
 ]
 
-# Umbral de valor real sobre el mercado
-MIN_EV_THRESHOLD = 0.025  # 2.5% de ventaja matemática
+# Umbral calibrado: 1.0% de valor esperado real (+EV) sobre el mercado
+MIN_EV_THRESHOLD = 0.010
 
 def cargar_historial():
     if not os.path.exists(CACHE_FILE):
@@ -38,9 +33,10 @@ def cargar_historial():
         with open(CACHE_FILE, "r") as f:
             data = json.load(f)
         ahora = time.time()
+        # Retener alertas de las ultimas 24 horas
         return {k: v for k, v in data.items() if ahora - v.get("timestamp", 0) < 86400}
     except Exception as e:
-        print(f"Error cargando caché: {e}")
+        print(f"Error cargando cache: {e}")
         return {}
 
 def guardar_historial(data):
@@ -48,7 +44,7 @@ def guardar_historial(data):
         with open(CACHE_FILE, "w") as f:
             json.dump(data, f, indent=2)
     except Exception as e:
-        print(f"Error guardando caché: {e}")
+        print(f"Error guardando cache: {e}")
 
 def enviar_telegram(mensaje):
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
@@ -62,14 +58,12 @@ def enviar_telegram(mensaje):
     requests.post(url, json=payload, timeout=10)
 
 def obtener_deportes_activos():
-    """Consulta la lista general para saber qué ligas tienen partidos abiertos sin gastar cuota extra."""
     url = "https://api.the-odds-api.com/v4/sports"
     params = {"apiKey": ODDS_API_KEY}
     try:
         r = requests.get(url, params=params, timeout=10)
         if r.status_code == 200:
             datos = r.json()
-            # Retorna solo las keys que están activas hoy
             return [s["key"] for s in datos if s.get("active", False)]
     except Exception as e:
         print(f"Error verificando deportes activos: {e}")
@@ -91,11 +85,10 @@ def escanear_liga(sport_key, historial):
         
         creditos_restantes = r.headers.get("x-requests-remaining", "N/A")
         partidos = r.json()
-        print(f"[{sport_key}] {len(partidos)} partidos. Créditos restantes: {creditos_restantes}")
+        print(f"[{sport_key}] {len(partidos)} partidos. Creditos restantes: {creditos_restantes}")
         
-        # Salvaguarda: si quedan menos de 25 créditos, parar
         if creditos_restantes.isdigit() and int(creditos_restantes) < 25:
-            print("AVISO: Menos de 25 créditos disponibles. Deteniendo para proteger límite.")
+            print("AVISO: Menos de 25 creditos. Deteniendo ejecucion.")
             return
 
         es_nba = "basketball" in sport_key
@@ -106,7 +99,6 @@ def escanear_liga(sport_key, historial):
             away = p.get("away_team")
             bookmakers = p.get("bookmakers", [])
             
-            # Agrupar cuotas por línea
             mercados_por_punto = {}
 
             for b in bookmakers:
@@ -132,61 +124,73 @@ def escanear_liga(sport_key, historial):
                             if punto not in mercados_por_punto:
                                 mercados_por_punto[punto] = {
                                     "over_quotes": [],
-                                    "fair_probs": []
+                                    "under_quotes": [],
+                                    "fair_probs_over": []
                                 }
                             
-                            # Cálculo No-Vig
+                            # Calculo No-Vig
                             inv_o = 1.0 / odds_over
                             inv_u = 1.0 / odds_under
                             prob_justa_o = inv_o / (inv_o + inv_u)
                             
-                            mercados_por_punto[punto]["fair_probs"].append(prob_justa_o)
+                            mercados_por_punto[punto]["fair_probs_over"].append(prob_justa_o)
                             mercados_por_punto[punto]["over_quotes"].append((odds_over, casa_nombre))
+                            mercados_por_punto[punto]["under_quotes"].append((odds_under, casa_nombre))
 
             for punto, datos in mercados_por_punto.items():
-                if len(datos["fair_probs"]) < 2:
+                if len(datos["fair_probs_over"]) < 2:
                     continue
 
-                prob_mercado = sum(datos["fair_probs"]) / len(datos["fair_probs"])
-                mejor_cuota, mejor_casa = max(datos["over_quotes"], key=lambda x: x[0])
+                prob_mercado_over = sum(datos["fair_probs_over"]) / len(datos["fair_probs_over"])
+                prob_mercado_under = 1.0 - prob_mercado_over
                 
-                ev = (prob_mercado * mejor_cuota) - 1
+                mejor_over, casa_over = max(datos["over_quotes"], key=lambda x: x[0])
+                mejor_under, casa_under = max(datos["under_quotes"], key=lambda x: x[0])
                 
-                if ev > 0.01:
-                    print(f"  > Candidato: {home} vs {away} ({punto}) | EV: +{ev*100:.2f}% | Cuota: {mejor_cuota} en {mejor_casa}")
+                ev_over = (prob_mercado_over * mejor_over) - 1
+                ev_under = (prob_mercado_under * mejor_under) - 1
 
-                mercado_str = f"Over {punto} Puntos" if es_nba else "Más de 2.5 Goles"
+                # Evaluar tanto Over como Under
+                evaluaciones = [
+                    ("Over", ev_over, mejor_over, casa_over, prob_mercado_over),
+                    ("Under", ev_under, mejor_under, casa_under, prob_mercado_under)
+                ]
 
-                if ev >= MIN_EV_THRESHOLD:
-                    clave_evento = f"{event_id}_{mercado_str}"
-                    
-                    if clave_evento in historial:
-                        cuota_previa = historial[clave_evento].get("cuota", 0.0)
-                        if mejor_cuota <= cuota_previa + 0.08:
-                            continue
+                for lado, ev_val, cuota, casa, prob_real in evaluaciones:
+                    if ev_val > 0.005:
+                        print(f"  > Candidato: {home} vs {away} ({lado} {punto}) | EV: +{ev_val*100:.2f}% | Cuota: {cuota} en {casa}")
 
-                    deporte_ico = "🏀" if es_nba else "⚽"
-                    torneo = "NBA" if es_nba else sport_key.replace("soccer_", "").replace("_", " ").title()
-                    
-                    mensaje = (
-                        f"{deporte_ico} <b>SEÑAL DE VALOR FILTRADA (+EV)</b>\n\n"
-                        f"🏆 <b>Competición:</b> {torneo}\n"
-                        f"⚔️ <b>Partido:</b> {home} vs {away}\n"
-                        f"🎯 <b>Mercado:</b> {mercado_str}\n"
-                        f"🏢 <b>Mejor Bookmaker:</b> {mejor_casa}\n"
-                        f"📈 <b>Cuota Top:</b> {mejor_cuota:.2f}\n"
-                        f"📊 <b>Prob. Real Mercado:</b> {prob_mercado * 100:.1f}%\n"
-                        f"💰 <b>Edge / EV Real:</b> +{ev * 100:.2f}%\n"
-                        f"🛡️ <b>Stake Sugerido:</b> 1.0U (1.0% bankroll)\n"
-                    )
-                    enviar_telegram(mensaje)
-                    print(f"[ALERTA ENVIADA] {home} vs {away} | Cuota: {mejor_cuota} | EV: +{ev*100:.2f}%")
-                    
-                    historial[clave_evento] = {
-                        "partido": f"{home} vs {away}",
-                        "cuota": mejor_cuota,
-                        "timestamp": time.time()
-                    }
+                    if ev_val >= MIN_EV_THRESHOLD:
+                        mercado_str = f"{lado} {punto} Puntos" if es_nba else f"{lado} {punto} Goles"
+                        clave_evento = f"{event_id}_{mercado_str}"
+                        
+                        if clave_evento in historial:
+                            cuota_previa = historial[clave_evento].get("cuota", 0.0)
+                            if cuota <= cuota_previa + 0.05:
+                                continue
+
+                        deporte_ico = "🏀" if es_nba else "⚽"
+                        torneo = "NBA" if es_nba else sport_key.replace("soccer_", "").replace("_", " ").title()
+                        
+                        mensaje = (
+                            f"{deporte_ico} <b>SEÑAL DE VALOR FILTRADA (+EV)</b>\n\n"
+                            f"🏆 <b>Competición:</b> {torneo}\n"
+                            f"⚔️ <b>Partido:</b> {home} vs {away}\n"
+                            f"🎯 <b>Mercado:</b> {mercado_str}\n"
+                            f"🏢 <b>Mejor Bookmaker:</b> {casa}\n"
+                            f"📈 <b>Cuota Top:</b> {cuota:.2f}\n"
+                            f"📊 <b>Prob. Real Mercado:</b> {prob_real * 100:.1f}%\n"
+                            f"💰 <b>Edge / EV Real:</b> +{ev_val * 100:.2f}%\n"
+                            f"🛡️ <b>Stake Sugerido:</b> 1.0U (1.0% bankroll)\n"
+                        )
+                        enviar_telegram(mensaje)
+                        print(f"[ALERTA ENVIADA] {home} vs {away} ({mercado_str}) | Cuota: {cuota} | EV: +{ev_val*100:.2f}%")
+                        
+                        historial[clave_evento] = {
+                            "partido": f"{home} vs {away}",
+                            "cuota": cuota,
+                            "timestamp": time.time()
+                        }
                     
     except Exception as e:
         print(f"Error procesando {sport_key}: {e}")
@@ -199,7 +203,6 @@ def main():
     historial = cargar_historial()
     deportes_disponibles = obtener_deportes_activos()
     
-    # Solo escanea las ligas que están activas hoy y que están en nuestra lista
     ligas_a_escanear = [s for s in TARGET_SPORTS if s in deportes_disponibles]
     print(f"Ligas con partidos activos detectadas: {len(ligas_a_escanear)}")
     
@@ -207,6 +210,9 @@ def main():
         escanear_liga(sport, historial)
         
     guardar_historial(historial)
+
+if __name__ == "__main__":
+    main()
 
 if __name__ == "__main__":
     main()
